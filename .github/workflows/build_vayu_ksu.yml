@@ -10,7 +10,7 @@ on:
       ksu_ref:
         description: "KernelSU-Next branch/tag"
         required: true
-        default: "legacy"
+        default: "v1.1.1"
 
 jobs:
   build_kernel:
@@ -59,12 +59,14 @@ jobs:
             vendor/xiaomi/vayu.config
           ./scripts/config --file out/.config \
             -e KSU \
+            -e KSU_KPROBES_HOOK \
             -e KPROBES \
             -e KPROBE_EVENTS \
             -e KALLSYMS \
             -e KALLSYMS_ALL \
             -e OVERLAY_FS
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_OVERLAY_FS" out/.config || true
 
       - name: Compile Kernel (vayu)
         run: |
