@@ -64,9 +64,10 @@ jobs:
             -e KPROBE_EVENTS \
             -e KALLSYMS \
             -e KALLSYMS_ALL \
-            -e OVERLAY_FS
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_OVERLAY_FS" out/.config || true
+            -e OVERLAY_FS \
+            -e THINLTO
+          yes "" | make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_OVERLAY_FS|CONFIG_LTO_CLANG|CONFIG_THINLTO" out/.config || true
 
       - name: Compile Kernel (vayu)
         run: |
@@ -79,7 +80,7 @@ jobs:
             CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            Image dtbs
+            Image dtbs < /dev/null
           ls -la out/arch/arm64/boot/
 
       - name: Package Flashable AnyKernel3 ZIP for TWRP
