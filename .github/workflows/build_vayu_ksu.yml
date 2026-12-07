@@ -47,6 +47,53 @@ jobs:
         run: |
           cd kernel
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksu_ref }}/kernel/setup.sh" | bash -s "${{ inputs.ksu_ref }}"
+          python3 - << 'PY'
+          import pathlib
+          ns_p = pathlib.Path("fs/namespace.c")
+          ns = ns_p.read_text()
+          if "int path_umount(" not in ns:
+              add = """static int can_umount(const struct path *path, int flags)
+          {
+              struct mount *mnt = real_mount(path->mnt);
+              if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
+                  return -EINVAL;
+              if (!may_mount())
+                  return -EPERM;
+              if (path->dentry != path->mnt->mnt_root)
+                  return -EINVAL;
+              if (!check_mnt(mnt))
+                  return -EINVAL;
+              if (mnt->mnt.mnt_flags & MNT_LOCKED)
+                  return -EINVAL;
+              if (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))
+                  return -EPERM;
+              return 0;
+          }
+
+          int path_umount(struct path *path, int flags)
+          {
+              struct mount *mnt = real_mount(path->mnt);
+              int ret;
+              ret = can_umount(path, flags);
+              if (!ret)
+                  ret = do_umount(mnt, flags);
+              dput(path->dentry);
+              mntput_no_expire(mnt);
+              return ret;
+          }
+
+          """
+              marker = "static bool is_mnt_ns_file("
+              assert marker in ns, "marker not found in fs/namespace.c"
+              ns_p.write_text(ns.replace(marker, add + marker, 1))
+          ih_p = pathlib.Path("fs/internal.h")
+          ih = ih_p.read_text()
+          if "int path_umount(" not in ih:
+              m2 = "extern void __init mnt_init(void);"
+              assert m2 in ih, "marker not found in fs/internal.h"
+              ih_p.write_text(ih.replace(m2, m2 + "\nint path_umount(struct path *path, int flags);", 1))
+          PY
+          grep -n "path_umount" fs/namespace.c fs/internal.h
 
       - name: Configure Defconfig + KPROBES + KSU
         run: |
