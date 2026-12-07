@@ -1,0 +1,130 @@
+name: Build KernelSU-Next for POCO X3 Pro (vayu)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_commit:
+        description: "crDroid sm8150 kernel branch or commit SHA"
+        required: true
+        default: "b4165c6450713914fa5db8dffd549b78c2396251"
+      ksu_ref:
+        description: "KernelSU-Next branch/tag"
+        required: true
+        default: "legacy"
+
+jobs:
+  build_kernel:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Maximize Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git libelf-dev \
+            libssl-dev python3 tar unzip wget xz-utils zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Download AOSP Clang (r547379)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz" -o clang.tar.gz
+          tar -xzf clang.tar.gz -C "$GITHUB_WORKSPACE/clang"
+          rm -f clang.tar.gz
+          "$GITHUB_WORKSPACE/clang/bin/clang" --version
+
+      - name: Clone crDroid sm8150 Kernel Source (exact vayu commit)
+        run: |
+          git clone https://github.com/crdroidandroid/android_kernel_xiaomi_sm8150 -b 17.0 --depth=50 kernel
+          cd kernel
+          git checkout "${{ inputs.kernel_commit }}" || { git fetch --unshallow && git checkout "${{ inputs.kernel_commit }}"; }
+
+      - name: Integrate KernelSU-Next (4.14 non-GKI)
+        run: |
+          cd kernel
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksu_ref }}/kernel/setup.sh" | bash -s "${{ inputs.ksu_ref }}"
+
+      - name: Configure Defconfig + KPROBES + KSU
+        run: |
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            vendor/sm8150-perf_defconfig \
+            vendor/debugfs.config \
+            vendor/xiaomi/sm8150-common.config \
+            vendor/xiaomi/vayu.config
+          ./scripts/config --file out/.config \
+            -e KSU \
+            -e KPROBES \
+            -e KPROBE_EVENTS \
+            -e KALLSYMS \
+            -e KALLSYMS_ALL \
+            -e OVERLAY_FS
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Compile Kernel (vayu)
+        run: |
+          cd kernel
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make -j"$(nproc)" O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CC=clang \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image dtbs
+          ls -la out/arch/arm64/boot/
+
+      - name: Package Flashable AnyKernel3 ZIP for TWRP
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 -b master anykernel
+          rm -rf anykernel/.git anykernel/modules anykernel/ramdisk anykernel/patch
+          cp kernel/out/arch/arm64/boot/Image anykernel/
+          if [ -d kernel/out/arch/arm64/boot/dts/qcom ]; then
+            cat kernel/out/arch/arm64/boot/dts/qcom/*.dtb > anykernel/dtb || true
+            [ -s anykernel/dtb ] || rm -f anykernel/dtb
+          fi
+          cat << 'EOF' > anykernel/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=crDroid-17.0 KernelSU-Next (vayu)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=vayu
+          device.name2=bhima
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+          cd anykernel
+          zip -r9 ../AnyKernel3-vayu-KernelSU-Next-4.14.357.zip * -x README.md
+          ls -lh ../AnyKernel3-vayu-KernelSU-Next-4.14.357.zip
+
+      - name: Upload Flashable TWRP ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-vayu-KernelSU-Next-4.14.357
+          path: AnyKernel3-vayu-KernelSU-Next-4.14.357.zip
+          retention-days: 14
