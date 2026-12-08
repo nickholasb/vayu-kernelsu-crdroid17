@@ -43,16 +43,25 @@ jobs:
           cd kernel
           git checkout "${{ inputs.kernel_commit }}" || { git fetch --unshallow && git checkout "${{ inputs.kernel_commit }}"; }
 
-      - name: Integrate KernelSU-Next (4.14 non-GKI)
+      - name: Integrate KernelSU-Next (4.14 Manual Hooks, no Kprobes)
         run: |
           cd kernel
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksu_ref }}/kernel/setup.sh" | bash -s "${{ inputs.ksu_ref }}"
           python3 - << 'PY'
           import pathlib
-          ns_p = pathlib.Path("fs/namespace.c")
-          ns = ns_p.read_text()
-          if "int path_umount(" not in ns:
-              add = """static int can_umount(const struct path *path, int flags)
+
+          def patch_once(path_str, target, replacement, check_str):
+              p = pathlib.Path(path_str)
+              txt = p.read_text()
+              if check_str in txt:
+                  print(f"SKIP {path_str} (already patched)")
+                  return
+              assert target in txt, f"Marker not found in {path_str}: {target!r}"
+              p.write_text(txt.replace(target, replacement, 1))
+              print(f"PATCHED {path_str}")
+
+          # 1. fs/namespace.c + fs/internal.h (path_umount)
+          add_umount = """static int can_umount(const struct path *path, int flags)
           {
               struct mount *mnt = real_mount(path->mnt);
               if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
@@ -83,19 +92,126 @@ jobs:
           }
 
           """
-              marker = "static bool is_mnt_ns_file("
-              assert marker in ns, "marker not found in fs/namespace.c"
-              ns_p.write_text(ns.replace(marker, add + marker, 1))
-          ih_p = pathlib.Path("fs/internal.h")
-          ih = ih_p.read_text()
-          if "int path_umount(" not in ih:
-              m2 = "extern void __init mnt_init(void);"
-              assert m2 in ih, "marker not found in fs/internal.h"
-              ih_p.write_text(ih.replace(m2, m2 + "\nint path_umount(struct path *path, int flags);", 1))
-          PY
-          grep -n "path_umount" fs/namespace.c fs/internal.h
+          patch_once("fs/namespace.c", "static bool is_mnt_ns_file(", add_umount + "static bool is_mnt_ns_file(", "int path_umount(")
+          patch_once("fs/internal.h", "extern void __init mnt_init(void);", "extern void __init mnt_init(void);\nint path_umount(struct path *path, int flags);", "int path_umount(")
 
-      - name: Configure Defconfig + KPROBES + KSU
+          # 1b. include/linux/seccomp.h (must be patched BEFORE make to keep task_struct ABI identical across all objects!)
+          patch_once("include/linux/seccomp.h", "#include <linux/thread_info.h>", "#include <linux/thread_info.h>\n#include <linux/atomic.h>", "<linux/atomic.h>")
+          patch_once("include/linux/seccomp.h", "struct seccomp {\n\tint mode;", "struct seccomp {\n\tint mode;\n\tatomic_t filter_count;", "atomic_t filter_count;")
+
+          # 2. fs/exec.c (do_execveat_common)
+          patch_once(
+              "fs/exec.c",
+              "static int do_execveat_common(int fd, struct filename *filename,\n\t\t\t      struct user_arg_ptr argv,\n\t\t\t      struct user_arg_ptr envp,\n\t\t\t      int flags)\n{\n\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);\n}",
+              """#ifdef CONFIG_KSU
+          extern bool ksu_execveat_hook __read_mostly;
+          extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+          extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);
+          #endif
+          static int do_execveat_common(int fd, struct filename *filename,
+          \t\t\t      struct user_arg_ptr argv,
+          \t\t\t      struct user_arg_ptr envp,
+          \t\t\t      int flags)
+          {
+          #ifdef CONFIG_KSU
+          \tif (unlikely(ksu_execveat_hook))
+          \t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+          \telse
+          \t\tksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
+          #endif
+          \treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);
+          }""",
+              "ksu_handle_execveat(",
+          )
+
+          # 3. fs/open.c (faccessat)
+          patch_once(
+              "fs/open.c",
+              "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n{",
+              """#ifdef CONFIG_KSU
+          extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);
+          #endif
+          SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+          {""",
+              "ksu_handle_faccessat(",
+          )
+          patch_once(
+              "fs/open.c",
+              "unsigned int lookup_flags = LOOKUP_FOLLOW;\n\n\tif (mode & ~S_IRWXO)",
+              """unsigned int lookup_flags = LOOKUP_FOLLOW;
+
+          #ifdef CONFIG_KSU
+          \tksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+          #endif
+
+          \tif (mode & ~S_IRWXO)""",
+              "ksu_handle_faccessat(&dfd",
+          )
+
+          # 4. fs/read_write.c (vfs_read)
+          patch_once(
+              "fs/read_write.c",
+              "ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)\n{\n\tssize_t ret;",
+              """#ifdef CONFIG_KSU
+          extern bool ksu_vfs_read_hook __read_mostly;
+          extern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr, size_t *count_ptr, loff_t **pos);
+          #endif
+          ssize_t vfs_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
+          {
+          \tssize_t ret;
+          #ifdef CONFIG_KSU
+          \tif (unlikely(ksu_vfs_read_hook))
+          \t\tksu_handle_vfs_read(&file, &buf, &count, &pos);
+          #endif""",
+              "ksu_handle_vfs_read(",
+          )
+
+          # 5. fs/stat.c (vfs_statx)
+          patch_once(
+              "fs/stat.c",
+              "int vfs_statx(int dfd, const char __user *filename, int flags,\n\t      struct kstat *stat, u32 request_mask)\n{",
+              """#ifdef CONFIG_KSU
+          extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
+          #endif
+          int vfs_statx(int dfd, const char __user *filename, int flags,
+          \t      struct kstat *stat, u32 request_mask)
+          {""",
+              "ksu_handle_stat(",
+          )
+          patch_once(
+              "fs/stat.c",
+              "unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;\n\n\tif ((flags &",
+              """unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;
+
+          #ifdef CONFIG_KSU
+          \tksu_handle_stat(&dfd, &filename, &flags);
+          #endif
+
+          \tif ((flags &""",
+              "ksu_handle_stat(&dfd",
+          )
+
+          # 6. drivers/input/input.c (input_handle_event)
+          patch_once(
+              "drivers/input/input.c",
+              "static void input_handle_event(struct input_dev *dev,\n\t\t\t       unsigned int type, unsigned int code, int value)\n{\n\tint disposition = input_get_disposition(dev, type, code, &value);",
+              """#ifdef CONFIG_KSU
+          extern bool ksu_input_hook __read_mostly;
+          extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);
+          #endif
+          static void input_handle_event(struct input_dev *dev,
+          \t\t\t       unsigned int type, unsigned int code, int value)
+          {
+          \tint disposition = input_get_disposition(dev, type, code, &value);
+          #ifdef CONFIG_KSU
+          \tif (unlikely(ksu_input_hook))
+          \t\tksu_handle_input_handle_event(&type, &code, &value);
+          #endif""",
+              "ksu_handle_input_handle_event(",
+          )
+          PY
+
+      - name: Configure Defconfig + Manual-Hook KSU (KPROBES OFF)
         run: |
           cd kernel
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
@@ -106,15 +222,14 @@ jobs:
             vendor/xiaomi/vayu.config
           ./scripts/config --file out/.config \
             -e KSU \
-            -e KSU_KPROBES_HOOK \
-            -e KPROBES \
-            -e KPROBE_EVENTS \
-            -e KALLSYMS \
-            -e KALLSYMS_ALL \
+            -e KSU_LSM_SECURITY_HOOKS \
+            -d KSU_KPROBES_HOOK \
+            -d KPROBES \
+            -d KPROBE_EVENTS \
             -e OVERLAY_FS \
             -e THINLTO
           yes "" | make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_OVERLAY_FS|CONFIG_LTO_CLANG|CONFIG_THINLTO" out/.config || true
+          grep -E "CONFIG_KSU|CONFIG_KPROBES|CONFIG_SHADOW_CALL_STACK|CONFIG_OVERLAY_FS|CONFIG_LTO_CLANG|CONFIG_THINLTO" out/.config || true
 
       - name: Compile Kernel (vayu)
         run: |
@@ -127,7 +242,7 @@ jobs:
             CC=clang \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            Image dtbs < /dev/null
+            Image < /dev/null
           ls -la out/arch/arm64/boot/
 
       - name: Package Flashable AnyKernel3 ZIP for TWRP
@@ -135,10 +250,6 @@ jobs:
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 -b master anykernel
           rm -rf anykernel/.git anykernel/modules anykernel/ramdisk anykernel/patch
           cp kernel/out/arch/arm64/boot/Image anykernel/
-          if [ -d kernel/out/arch/arm64/boot/dts/qcom ]; then
-            cat kernel/out/arch/arm64/boot/dts/qcom/*.dtb > anykernel/dtb || true
-            [ -s anykernel/dtb ] || rm -f anykernel/dtb
-          fi
           cat << 'EOF' > anykernel/anykernel.sh
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
